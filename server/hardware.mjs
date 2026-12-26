@@ -75,6 +75,21 @@ $disks = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -ne $null
   );
   const data = JSON.parse(stdout.trim());
   const cleanText = (s) => String(s || '').replace(/[\u200E\u200F\u202A-\u202E]/g, '').trim();
+  const nvidiaVram = new Map();
+  try {
+    const { stdout } = await execFileAsync(
+      'nvidia-smi.exe',
+      ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'],
+      { timeout: 2500, windowsHide: true, encoding: 'utf8' }
+    );
+    for (const line of stdout.trim().split(/\r?\n/)) {
+      const [name, memoryMiB, driverVersion] = line.split(',').map((value) => value.trim());
+      const mb = Number(memoryMiB);
+      if (name && Number.isFinite(mb) && mb > 0) {
+        nvidiaVram.set(name.toLowerCase(), { vramGB: Math.round((mb / 1024) * 100) / 100, driverVersion });
+      }
+    }
+  } catch { /* NVIDIA SMI is optional and absent on non-NVIDIA machines. */ }
   const gpus = (Array.isArray(data.gpus) ? data.gpus : [data.gpus]).filter(Boolean).map((g) => {
     const name = String(g.name || 'Unknown GPU');
     const vendor = /nvidia/i.test(name)
@@ -84,15 +99,16 @@ $disks = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -ne $null
         : /intel/i.test(name)
           ? 'Intel'
           : 'Unknown';
-    const vramGB = toGB(Number(g.adapterRamBytes));
+    const nvidia = nvidiaVram.get(name.toLowerCase());
+    const vramGB = nvidia?.vramGB ?? toGB(Number(g.adapterRamBytes));
     const win32Capped = g.memorySource !== 'driver-registry' &&
       vramGB !== null && vramGB >= 3.9 && vramGB <= 4.1;
     return {
       name,
       vendor,
-      driverVersion: String(g.driverVersion || 'غير معروف'),
+      driverVersion: String(nvidia?.driverVersion || g.driverVersion || 'غير معروف'),
       vramGB,
-      vramSource: String(g.memorySource || 'win32-video-controller'),
+      vramSource: nvidia ? 'nvidia-smi' : String(g.memorySource || 'win32-video-controller'),
       vramNote: win32Capped
         ? 'ملاحظة: قراءة Win32 تبلغ نحو 4GB، وقد تكون هذه القيمة محدودة بسبب الاستعلام. تعذرت قراءة القيمة من سجل تعريف البطاقة؛ لا يمكن تأكيد الذاكرة الفعلية هنا.'
         : null,
@@ -126,9 +142,52 @@ export async function inspectHardware() {
   if (os.platform() === 'win32') {
     try {
       return await probeWindows();
-    } catch {
-      // Fall through to generic Node OS info
-    }
+    } catch { /* Some managed Windows policies deny CIM/WMI queries. */ }
+    // The display-driver registry is readable on many machines where CIM is
+    // blocked.  It gives us a useful GPU recommendation instead of silently
+    // pretending that the machine has no graphics card.
+    try {
+      const script = `
+$items = Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Video' -ErrorAction Stop | ForEach-Object {
+  Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+  }
+}
+$items | Where-Object { $_.DriverDesc } | ForEach-Object {
+  $memory = $_.'HardwareInformation.qwMemorySize'
+  if (-not $memory) { $memory = $_.'HardwareInformation.MemorySize' }
+  [PSCustomObject]@{ name=[string]$_.DriverDesc; driverVersion=[string]$_.DriverVersion; memoryBytes=[double]$memory }
+} | Sort-Object name -Unique | ConvertTo-Json -Compress
+`;
+      const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        timeout: 6000, windowsHide: true, encoding: 'utf8',
+      });
+      const parsed = JSON.parse(stdout.trim() || '[]');
+      const entries = (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean);
+      const gpus = entries.map((gpu) => {
+        const name = String(gpu.name || 'Unknown GPU').trim();
+        const vendor = /nvidia/i.test(name) ? 'NVIDIA' : /amd|radeon/i.test(name) ? 'AMD' : /intel/i.test(name) ? 'Intel' : 'Unknown';
+        return {
+          name,
+          vendor,
+          driverVersion: String(gpu.driverVersion || 'غير معروف'),
+          vramGB: toGB(Number(gpu.memoryBytes)),
+          vramSource: 'windows-driver-registry',
+          vramNote: null,
+          status: 'Registry detected',
+        };
+      });
+      if (gpus.length) {
+        const cpus = os.cpus();
+        return {
+          osName: os.type(), osVersion: os.release(), platform: 'win32', arch: os.arch(),
+          cpuName: cpus[0]?.model || 'Unknown CPU', cpuCores: cpus.length, cpuThreads: cpus.length,
+          ramGB: toGB(os.totalmem()) ?? 0, freeRamGB: toGB(os.freemem()) ?? 0,
+          gpus, disks: [], primaryFreeDiskGB: null, checkedAt: new Date().toISOString(),
+          source: 'windows-registry-fallback',
+        };
+      }
+    } catch { /* Use the final generic fallback below. */ }
   }
   const cpus = os.cpus();
   return {

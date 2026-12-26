@@ -99,7 +99,15 @@ export const ResourceLibraryView: React.FC = () => {
 
   const startEdit = (entry: ResourceEntry) => {
     setEditingId(entry.id);
-    const { id: _id, builtIn: _builtIn, ...values } = entry;
+    const values = {
+      name: entry.name,
+      category: entry.category,
+      access: entry.access,
+      summary: entry.summary,
+      details: entry.details,
+      url: entry.url,
+      sourceUrl: entry.sourceUrl,
+    };
     setDraft(values);
     setFormOpen(true);
     setError('');

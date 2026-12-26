@@ -30,7 +30,7 @@ export interface HardwareReport {
   disks: DiskInfo[];
   primaryFreeDiskGB: number | null;
   checkedAt: string;
-  source: 'windows-cim' | 'node-os-fallback';
+  source: 'windows-cim' | 'windows-registry-fallback' | 'node-os-fallback';
 }
 
 export interface LocalModelEntry {

@@ -55,6 +55,22 @@ describe('Device Setup Hardware Evaluation', () => {
     expect(result.models[0]?.id).toBe('sdxl-base');
   });
 
+  it('uses the discrete NVIDIA GPU when Windows lists an Intel GPU first', () => {
+    const result = evaluateHardwareForLocalAi({
+      osName: 'Windows 11', osVersion: '11', platform: 'win32', arch: 'x64',
+      cpuName: 'Test CPU', cpuCores: 8, cpuThreads: 16, ramGB: 32, freeRamGB: 20,
+      gpus: [
+        { name: 'Intel UHD Graphics', vendor: 'Intel', driverVersion: '31.0', vramGB: null, vramNote: 'shared memory', status: 'OK' },
+        { name: 'NVIDIA GeForce RTX 4070', vendor: 'NVIDIA', driverVersion: '560.0', vramGB: 12, vramNote: null, status: 'OK' },
+      ],
+      disks: [{ mount: 'C:', freeGB: 100, usedGB: 50 }], primaryFreeDiskGB: 100,
+      checkedAt: new Date().toISOString(), source: 'windows-cim',
+    });
+    expect(result.primaryGpuName).toContain('RTX 4070');
+    expect(result.recommendedEngineId).toBe('win-cuda12');
+    expect(result.recommendedModelId).toBe('sdxl-base');
+  });
+
   it('selects Vulkan + SD 1.5 for Intel GPUs', () => {
     const result = evaluateHardwareForLocalAi({
       osName: 'Windows 11', osVersion: '11', platform: 'win32', arch: 'x64',

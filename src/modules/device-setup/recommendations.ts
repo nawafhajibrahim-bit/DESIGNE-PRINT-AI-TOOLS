@@ -15,13 +15,26 @@ export interface DeviceEvaluation {
   models: LocalModelEntry[];
 }
 
+/**
+ * Windows can list an integrated GPU before a discrete one.  The first entry
+ * is therefore not necessarily the device that will run the model.  Prefer
+ * CUDA-capable NVIDIA, then the GPU with the most reliably reported VRAM.
+ */
+function chooseComputeGpu(gpus: HardwareReport['gpus']) {
+  const priority = (gpu: HardwareReport['gpus'][number]) =>
+    gpu.vendor === 'NVIDIA' ? 3 : gpu.vendor === 'AMD' ? 2 : gpu.vendor === 'Intel' ? 1 : 0;
+  return [...gpus].sort((a, b) =>
+    priority(b) - priority(a) || (b.vramGB ?? -1) - (a.vramGB ?? -1)
+  )[0] ?? null;
+}
+
 export function evaluateHardwareForLocalAi(hw: HardwareReport): DeviceEvaluation {
   const warnings: string[] = [];
-  const primaryGpu = hw.gpus[0] ?? null;
+  const primaryGpu = chooseComputeGpu(hw.gpus);
   const hasNvidiaGpu = hw.gpus.some((g) => g.vendor === 'NVIDIA');
   const hasAmdGpu = hw.gpus.some((g) => g.vendor === 'AMD');
   const hasIntelGpu = hw.gpus.some((g) => g.vendor === 'Intel');
-  const bestVramGB = hw.gpus.reduce((max, g) => Math.max(max, g.vramGB ?? 0), 0);
+  const bestVramGB = primaryGpu?.vramGB ?? 0;
   const vramGB = primaryGpu?.vramGB ?? null;
   const isRx580 = Boolean(primaryGpu && /RX\s?5[0-9]{2}|RX\s?4[0-9]{2}/i.test(primaryGpu.name));
   const freeDisk = hw.primaryFreeDiskGB ?? 0;

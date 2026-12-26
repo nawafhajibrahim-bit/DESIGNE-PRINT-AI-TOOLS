@@ -218,6 +218,19 @@ const job = {
 
 let engineProcess = null;
 let runningEngineKey = null;
+let lastEngineLog = '';
+
+function appendEngineLog(chunk) {
+  lastEngineLog = `${lastEngineLog}${String(chunk || '')}`.slice(-6000);
+}
+
+function engineFailureMessage(engine) {
+  const detail = lastEngineLog.trim().split(/\r?\n/).filter(Boolean).slice(-4).join(' | ');
+  const suggestion = engine.backend === 'gpu'
+    ? 'جرّب محرك Vulkan أو CPU من صفحة إعداد الجهاز بعد تحديث تعريف البطاقة.'
+    : 'تحقق من توفر ذاكرة RAM كافية ثم أعد المحاولة.';
+  return `توقف محرك ${engine.shortLabel} أثناء بدء التشغيل. ${suggestion}${detail ? ` تفاصيل المحرك: ${detail}` : ''}`;
+}
 
 function engineTotalBytes(engine) {
   return engine.bytes + (engine.runtime ? engine.runtime.bytes : 0);
@@ -308,12 +321,15 @@ function inspectInstalled(root = resolveInstallRoot()) {
 export function selectBestLocalAiPlan(hardware) {
   const platform = hardware?.platform || process.platform;
   const gpus = Array.isArray(hardware?.gpus) ? hardware.gpus : [];
-  const primaryGpu = gpus[0] || null;
+  const vendorPriority = (gpu) => gpu.vendor === 'NVIDIA' ? 3 : gpu.vendor === 'AMD' ? 2 : gpu.vendor === 'Intel' ? 1 : 0;
+  const primaryGpu = [...gpus].sort((a, b) =>
+    vendorPriority(b) - vendorPriority(a) || (Number(b.vramGB) || -1) - (Number(a.vramGB) || -1)
+  )[0] || null;
   const hasNvidia = gpus.some((g) => g.vendor === 'NVIDIA');
   const hasAmd = gpus.some((g) => g.vendor === 'AMD');
   const hasIntel = gpus.some((g) => g.vendor === 'Intel');
   const isRx580 = Boolean(primaryGpu && /RX\s?5[0-9]{2}|RX\s?4[0-9]{2}/i.test(primaryGpu.name));
-  const bestVram = gpus.reduce((max, g) => Math.max(max, Number(g.vramGB) || 0), 0);
+  const bestVram = Number(primaryGpu?.vramGB) || 0;
   const ramGB = Number(hardware?.ramGB) || 0;
 
   let recommendedEngineId = 'win-cpu';
@@ -726,7 +742,12 @@ export async function ensureLocalAiEngine() {
     '--eager-load',
   ];
 
-  engineProcess = spawn(exe, args, { cwd: state.root, windowsHide: true, stdio: 'ignore' });
+  // Keep a short rolling log.  A silent process makes a missing GPU runtime or
+  // incompatible driver impossible for a non-technical user to diagnose.
+  lastEngineLog = '';
+  engineProcess = spawn(exe, args, { cwd: state.root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  engineProcess.stdout?.on('data', appendEngineLog);
+  engineProcess.stderr?.on('data', appendEngineLog);
   runningEngineKey = desiredKey;
   engineProcess.once('error', () => {
     engineProcess = null;
@@ -741,14 +762,12 @@ export async function ensureLocalAiEngine() {
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 1000));
     if (!engineProcess) {
-      throw new Error(
-        `توقف محرك ${engine.shortLabel} أثناء بدء التشغيل. ${engine.backend === 'gpu' ? 'جرّب التبديل إلى محرك Vulkan أو CPU من صفحة إعداد الجهاز.' : 'تحقق من توفر ذاكرة RAM كافية.'}`
-      );
+      throw new Error(engineFailureMessage(engine));
     }
     try {
       const response = await fetch(endpoint, { signal: AbortSignal.timeout(1500) });
       if (response.ok) return { engine, model };
     } catch { /* Still loading the model. */ }
   }
-  throw new Error('استغرق تحميل النموذج وقتاً أطول من المتوقع؛ تحقق من ذاكرة الجهاز ثم أعد المحاولة.');
+  throw new Error(`استغرق تحميل النموذج وقتاً أطول من المتوقع؛ تحقق من ذاكرة الجهاز ثم أعد المحاولة.${lastEngineLog.trim() ? ` آخر سجل: ${lastEngineLog.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' | ')}` : ''}`);
 }
