@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Sparkles,
   Maximize2,
@@ -14,6 +14,10 @@ import {
   ShieldCheck,
   Eraser,
   BookOpen,
+  HardDriveDownload,
+  Loader2,
+  X,
+  Download,
 } from 'lucide-react';
 import { useStudioStore } from '../../store/useStudioStore';
 import type { StudioModule } from '../../types/studio';
@@ -89,6 +93,68 @@ export const HomeView: React.FC = () => {
   const openProject = useStudioStore((s) => s.openProject);
   const openImageFileIntoProject = useStudioStore((s) => s.openImageFileIntoProject);
   const backendHealthy = useStudioStore((s) => s.backendHealthy);
+  const [quickSetup, setQuickSetup] = useState<'checking' | 'offer' | 'confirm' | 'error' | 'hidden'>('checking');
+  const [quickSetupError, setQuickSetupError] = useState('');
+  const [recommendation, setRecommendation] = useState<{ engineId: string; modelId: string; engine: string; model: string; bytes: number } | null>(null);
+
+  useEffect(() => {
+    const storage = typeof window !== 'undefined' ? window.localStorage : null;
+    if (storage?.getItem('aips-onboarding-dismissed') === '1') {
+      setQuickSetup('hidden');
+      return;
+    }
+    void (async () => {
+      try {
+        const response = await fetch('/api/local-ai/catalog', { cache: 'no-store' });
+        if (!response.ok) throw new Error('غير متاح');
+        const data = await response.json() as {
+          plan: { recommendedEngineId: string; recommendedModelId: string; totalDownloadBytes: number; availableEngines: Array<{ id: string; shortLabel: string }>; availableModels: Array<{ id: string; name: string }> };
+          status: { status: string };
+        };
+        if (data.status.status === 'ready') {
+          setQuickSetup('hidden');
+          return;
+        }
+        const engine = data.plan.availableEngines.find((item) => item.id === data.plan.recommendedEngineId);
+        const model = data.plan.availableModels.find((item) => item.id === data.plan.recommendedModelId);
+        setRecommendation({
+          engineId: data.plan.recommendedEngineId,
+          modelId: data.plan.recommendedModelId,
+          engine: engine?.shortLabel || data.plan.recommendedEngineId,
+          model: model?.name || data.plan.recommendedModelId,
+          bytes: data.plan.totalDownloadBytes,
+        });
+        setQuickSetup('offer');
+      } catch {
+        // A browser-only deployment still has useful image and print features.
+        setQuickSetup('hidden');
+      }
+    })();
+  }, []);
+
+  const dismissQuickSetup = () => {
+    window.localStorage?.setItem('aips-onboarding-dismissed', '1');
+    setQuickSetup('hidden');
+  };
+
+  const installRecommendation = async () => {
+    if (!recommendation) return;
+    setQuickSetup('checking');
+    setQuickSetupError('');
+    try {
+      const response = await fetch('/api/local-ai/install', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engineId: recommendation.engineId, modelId: recommendation.modelId }),
+      });
+      const data = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(data.error || 'تعذّر بدء الإعداد.');
+      window.localStorage?.setItem('aips-onboarding-dismissed', '1');
+      setModule('device-setup');
+    } catch (error) {
+      setQuickSetupError(error instanceof Error ? error.message : 'تعذّر بدء الإعداد.');
+      setQuickSetup('error');
+    }
+  };
 
   const handleOpenImage = async (file: File) => {
     await openImageFileIntoProject(file, {
@@ -138,6 +204,40 @@ export const HomeView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {quickSetup !== 'hidden' && (
+        <section className="rounded-2xl border border-teal-200 bg-gradient-to-l from-teal-50 to-white p-5 shadow-xs">
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex gap-3">
+              <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-teal-700 text-white">
+                {quickSetup === 'checking' ? <Loader2 className="w-5 h-5 animate-spin" /> : <Cpu className="w-5 h-5" />}
+              </div>
+              <div>
+                <h2 className="font-extrabold text-slate-900">إعداد سريع للذكاء المحلي</h2>
+                {quickSetup === 'offer' && recommendation && (
+                  <p className="mt-1 text-sm leading-relaxed text-slate-700">
+                    فحصنا جهازك واخترنا تلقائياً <strong>{recommendation.engine}</strong> مع <strong>{recommendation.model}</strong>.
+                    لن تحتاج إلى أوامر أو إعدادات يدوية.
+                  </p>
+                )}
+                {quickSetup === 'confirm' && recommendation && (
+                  <p className="mt-1 text-sm leading-relaxed text-slate-700">
+                    سيتم تنزيل نحو <strong>{(recommendation.bytes / 1_000_000_000).toFixed(1)} GB</strong>، ثم سيختبر التطبيق المحرك من صفحة الإعداد.
+                  </p>
+                )}
+                {quickSetup === 'checking' && <p className="mt-1 text-sm text-slate-600">جارٍ تجهيز الإعداد الآمن…</p>}
+                {quickSetup === 'error' && <p className="mt-1 text-sm text-red-700">{quickSetupError}</p>}
+              </div>
+            </div>
+            <button onClick={dismissQuickSetup} className="rounded-lg p-1 text-slate-500 hover:bg-white" aria-label="إعداد لاحقاً" title="إعداد لاحقاً"><X className="w-4 h-4" /></button>
+          </div>
+          <div className="mt-4 flex flex-wrap gap-2 pr-[52px]">
+            {quickSetup === 'offer' && <button onClick={() => setQuickSetup('confirm')} className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-teal-800"><HardDriveDownload className="w-4 h-4" />ابدأ الإعداد السهل</button>}
+            {quickSetup === 'confirm' && <><button onClick={() => void installRecommendation()} className="inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-teal-800"><Download className="w-4 h-4" />نزّل وثبّت تلقائياً</button><button onClick={() => setQuickSetup('offer')} className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-700">رجوع</button></>}
+            {quickSetup === 'error' && <button onClick={() => setQuickSetup('offer')} className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-700">إعادة المحاولة</button>}
+          </div>
+        </section>
+      )}
 
       {/* Four main module cards */}
       <section className="space-y-4">
