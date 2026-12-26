@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -526,7 +526,15 @@ async function moveAllEntries(sourceDir, destDir) {
     const from = path.join(sourceDir, entry.name);
     const to = path.join(destDir, entry.name);
     await rm(to, { recursive: true, force: true });
-    await rename(from, to);
+    try {
+      await rename(from, to);
+    } catch (error) {
+      // The temporary directory may be on C: while the user selected D: for
+      // models. Windows does not allow rename() across volumes (EXDEV).
+      if (error?.code !== 'EXDEV') throw error;
+      await cp(from, to, { recursive: entry.isDirectory(), force: true, errorOnExist: false });
+      await rm(from, { recursive: entry.isDirectory(), force: true });
+    }
   }
 }
 
