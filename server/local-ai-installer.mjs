@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createWriteStream, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readdir, rename, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -248,6 +248,14 @@ function getCandidateRoots() {
   return [...new Set(roots)];
 }
 
+function hasInstallArtifacts(dir) {
+  if (existsSync(path.join(dir, '.downloads'))) return true;
+  for (const model of Object.values(MODEL_CATALOG)) {
+    if (existsSync(`${path.join(dir, 'models', model.filename)}.partial`)) return true;
+  }
+  return false;
+}
+
 function readManifestFrom(dir) {
   try {
     const file = path.join(dir, MANIFEST_NAME);
@@ -266,6 +274,10 @@ function writeManifestTo(dir, data) {
 function resolveInstallRoot() {
   for (const dir of getCandidateRoots()) {
     if (existsSync(path.join(dir, MANIFEST_NAME))) {
+      job.root = dir;
+      return dir;
+    }
+    if (hasInstallArtifacts(dir)) {
       job.root = dir;
       return dir;
     }
@@ -291,6 +303,10 @@ function getEngineExePath(root, engineId) {
   return scoped;
 }
 
+function getEngineCompletionMarker(root, engineId) {
+  return path.join(root, 'engine', engineId, '.aips-complete.json');
+}
+
 function getModelPath(root, modelId) {
   const model = MODEL_CATALOG[modelId];
   if (!model) return null;
@@ -301,7 +317,12 @@ function inspectInstalled(root = resolveInstallRoot()) {
   const manifest = readManifestFrom(root) || {};
   const installedEngines = Object.keys(ENGINE_CATALOG).filter((id) => {
     const exe = getEngineExePath(root, id);
-    return exe && existsSync(exe);
+    // A legacy successful installation has an active manifest; new installs
+    // also require a completion marker so a partially extracted engine is not
+    // mistaken for a usable one after an interrupted install.
+    return exe && existsSync(exe) && (
+      existsSync(getEngineCompletionMarker(root, id)) || manifest.activeEngineId === id
+    );
   });
   const installedModels = Object.keys(MODEL_CATALOG).filter((id) => {
     const file = getModelPath(root, id);
@@ -471,40 +492,95 @@ export function stopLocalAiEngine() {
 
 async function hashFile(file) {
   const hash = createHash('sha256');
-  const { createReadStream } = await import('node:fs');
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest('hex');
 }
 
-async function downloadVerified(url, destination, expectedBytes, expectedSha, controller) {
-  const response = await fetch(url, { signal: controller.signal, redirect: 'follow' });
+async function existingFileSize(file) {
+  try {
+    const info = await stat(file);
+    return info.isFile() ? info.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Download into a persistent .partial file.  A cancelled connection leaves
+ * verified-prefix bytes on disk and the next run asks the origin only for the
+ * missing range.  If an origin does not support ranges, it safely restarts
+ * that one file instead of producing a corrupt concatenation.
+ */
+async function downloadVerified(url, destination, expectedBytes, expectedSha, controller, label = 'الملف') {
+  let startingBytes = await existingFileSize(destination);
+  if (startingBytes > expectedBytes) {
+    await rm(destination, { force: true });
+    startingBytes = 0;
+  }
+  if (startingBytes === expectedBytes) {
+    const checksum = await hashFile(destination);
+    if (checksum === expectedSha) return { resumed: true, reused: true };
+    await rm(destination, { force: true });
+    startingBytes = 0;
+  }
+
+  const hash = createHash('sha256');
+  if (startingBytes > 0) {
+    for await (const chunk of createReadStream(destination)) hash.update(chunk);
+    job.stage = `استئناف تنزيل ${label} من ${(startingBytes / expectedBytes * 100).toFixed(0)}%`;
+  }
+  job.receivedBytes = startingBytes;
+  job.totalBytes = expectedBytes;
+  job.progress = Math.min(99, Math.floor((startingBytes / expectedBytes) * 100));
+
+  let response = await fetch(url, {
+    signal: controller.signal,
+    redirect: 'follow',
+    headers: startingBytes > 0 ? { Range: `bytes=${startingBytes}-` } : {},
+  });
+  // Some CDNs ignore Range. Start this one file from zero rather than append a
+  // complete response to the already-downloaded prefix.
+  if (startingBytes > 0 && response.status !== 206) {
+    await rm(destination, { force: true });
+    startingBytes = 0;
+    job.receivedBytes = 0;
+    job.progress = 0;
+    job.stage = `الخادم لا يدعم الاستئناف؛ إعادة تنزيل ${label} بأمان`;
+    response = await fetch(url, { signal: controller.signal, redirect: 'follow' });
+  }
   if (!response.ok || !response.body) {
     throw new Error(`تعذّر التنزيل من المصدر الرسمي (HTTP ${response.status}).`);
   }
-  const length = Number(response.headers.get('content-length')) || expectedBytes;
-  if (length > expectedBytes * 1.02) {
+  const length = Number(response.headers.get('content-length')) || (expectedBytes - startingBytes);
+  if (startingBytes + length > expectedBytes * 1.01) {
     throw new Error('حجم التنزيل تجاوز الحد المتوقع؛ أُوقف لحماية المساحة.');
   }
-  job.receivedBytes = 0;
-  job.totalBytes = expectedBytes;
-  const digest = createHash('sha256');
   const meter = new Transform({
     transform(chunk, _encoding, callback) {
       job.receivedBytes += chunk.length;
       if (job.receivedBytes > expectedBytes * 1.01) {
         return callback(new Error('تجاوز الملف الحجم المتوقع.'));
       }
-      digest.update(chunk);
+      hash.update(chunk);
       job.progress = Math.min(99, Math.floor((job.receivedBytes / expectedBytes) * 100));
       callback(null, chunk);
     },
   });
-  await pipeline(Readable.fromWeb(response.body), meter, createWriteStream(destination, { flags: 'wx' }), { signal: controller.signal });
-  const actual = digest.digest('hex');
+  await pipeline(
+    Readable.fromWeb(response.body), meter,
+    createWriteStream(destination, { flags: startingBytes > 0 ? 'a' : 'w' }),
+    { signal: controller.signal }
+  );
+  if (job.receivedBytes !== expectedBytes) {
+    // Retain a short/partial transfer for the next run.
+    throw new Error(`اكتمل اتصال غير كامل لـ ${label}. احتفظنا بالجزء المنزّل وسيُستأنف تلقائياً.`);
+  }
+  const actual = hash.digest('hex');
   if (job.receivedBytes !== expectedBytes || actual !== expectedSha) {
     await rm(destination, { force: true });
     throw new Error('فشل التحقق من الحجم أو SHA-256؛ حُذف الملف غير المطابق.');
   }
+  return { resumed: startingBytes > 0, reused: false };
 }
 
 function extractZip(archive, target) {
@@ -572,6 +648,7 @@ export async function startLocalAiInstall(options = {}) {
   }
 
   const existing = inspectInstalled();
+  const existingHasArtifacts = hasInstallArtifacts(existing.root);
   const needEngine = !existing.installedEngines.includes(engine.id);
   const needModel = !existing.installedModels.includes(model.id);
 
@@ -586,7 +663,7 @@ export async function startLocalAiInstall(options = {}) {
 
   // Reuse existing folder if it has enough space (or when only adding a second model/engine)
   let root = existing.root;
-  if (existing.installedEngines.length === 0 && existing.installedModels.length === 0) {
+  if (existing.installedEngines.length === 0 && existing.installedModels.length === 0 && !existingHasArtifacts) {
     if (process.platform === 'win32') {
       const candidate = [...(hardware.disks || [])]
         .sort((a, b) => b.freeGB - a.freeGB)
@@ -616,18 +693,24 @@ export async function startLocalAiInstall(options = {}) {
   job.controller = controller;
 
   void (async () => {
-    const temp = await mkdtemp(path.join(os.tmpdir(), 'aipsd-'));
+    // Keep downloads on the chosen installation drive.  Unlike the temporary
+    // extraction folder, this directory survives app restarts and allows
+    // range-resume for large models and engine archives.
+    await mkdir(root, { recursive: true });
+    const downloadsDir = path.join(root, '.downloads');
+    await mkdir(downloadsDir, { recursive: true });
+    const temp = await mkdtemp(path.join(root, '.install-work-'));
     try {
       const engineDir = path.join(root, 'engine', engine.id);
       const modelDest = getModelPath(root, model.id);
       await mkdir(path.dirname(modelDest), { recursive: true });
 
       if (needEngine) {
-        const archive = path.join(temp, 'engine.zip');
+        const archive = path.join(downloadsDir, `${engine.id}.zip.partial`);
         const extractDir = path.join(temp, 'unpacked');
         await mkdir(extractDir, { recursive: true });
         job.stage = `تنزيل محرك ${engine.shortLabel} الرسمي والتحقق منه`;
-        await downloadVerified(engine.url, archive, engine.bytes, engine.sha256, controller);
+        await downloadVerified(engine.url, archive, engine.bytes, engine.sha256, controller, `محرك ${engine.shortLabel}`);
         job.stage = `فك ملفات محرك ${engine.shortLabel}`;
         job.progress = 0;
         await extractZip(archive, extractDir);
@@ -638,11 +721,11 @@ export async function startLocalAiInstall(options = {}) {
         await moveAllEntries(path.dirname(extractedExe), engineDir);
 
         if (engine.runtime) {
-          const rtArchive = path.join(temp, 'runtime.zip');
+          const rtArchive = path.join(downloadsDir, `${engine.id}-runtime.zip.partial`);
           const rtExtract = path.join(temp, 'rt-unpacked');
           await mkdir(rtExtract, { recursive: true });
           job.stage = 'تنزيل حزمة CUDA 12 Runtime والتحقق منها';
-          await downloadVerified(engine.runtime.url, rtArchive, engine.runtime.bytes, engine.runtime.sha256, controller);
+          await downloadVerified(engine.runtime.url, rtArchive, engine.runtime.bytes, engine.runtime.sha256, controller, 'حزمة CUDA Runtime');
           job.stage = 'دمج مكتبات CUDA 12 مع المحرك';
           job.progress = 0;
           await extractZip(rtArchive, rtExtract);
@@ -652,6 +735,11 @@ export async function startLocalAiInstall(options = {}) {
             : rtExtract;
           await moveAllEntries(singleDir, engineDir);
         }
+        writeFileSync(getEngineCompletionMarker(root, engine.id), JSON.stringify({
+          engineId: engine.id, version: ENGINE_RELEASE_VERSION, completedAt: new Date().toISOString(),
+        }), 'utf8');
+        await rm(archive, { force: true });
+        if (engine.runtime) await rm(path.join(downloadsDir, `${engine.id}-runtime.zip.partial`), { force: true });
       }
 
       if (needModel) {
@@ -660,8 +748,7 @@ export async function startLocalAiInstall(options = {}) {
         job.totalBytes = model.bytes;
         job.progress = 0;
         const partial = `${modelDest}.partial`;
-        await rm(partial, { force: true });
-        await downloadVerified(model.url, partial, model.bytes, model.sha256, controller);
+        await downloadVerified(model.url, partial, model.bytes, model.sha256, controller, `نموذج ${model.name}`);
         await rename(partial, modelDest);
         if ((await hashFile(modelDest)) !== model.sha256) {
           await rm(modelDest, { force: true });
@@ -688,7 +775,7 @@ export async function startLocalAiInstall(options = {}) {
     } catch (error) {
       job.status = controller.signal.aborted ? 'not-installed' : 'error';
       job.error = controller.signal.aborted
-        ? 'أُلغي التنزيل. يمكنك البدء من جديد في أي وقت.'
+        ? 'أُلغي التنزيل. احتفظنا بالجزء المنزّل وسيُستأنف تلقائياً عند المحاولة التالية.'
         : (error instanceof Error ? error.message : 'فشل التثبيت المحلي.');
       job.stage = controller.signal.aborted ? 'أُلغي' : 'توقف التثبيت';
     } finally {
@@ -704,7 +791,7 @@ export function cancelLocalAiInstall() {
   if (job.status !== 'installing' || !job.controller) return getLocalAiInstallStatus();
   job.controller.abort();
   job.status = 'cancelling';
-  return { ...getLocalAiInstallStatus(), status: 'cancelling', stage: 'جارٍ إيقاف التنزيل وحذف الملف الجزئي' };
+  return { ...getLocalAiInstallStatus(), status: 'cancelling', stage: 'جارٍ إيقاف التنزيل مع الاحتفاظ بالجزء المنزّل للاستئناف' };
 }
 
 export async function ensureLocalAiEngine() {
